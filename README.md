@@ -1,59 +1,36 @@
 # SQL Support Bot
 
-Customer support chatbot built with DeepAgents that interacts with a SQL database (Chinook music store) to answer questions about music and customer accounts.
+A LangChain chatbot for a sample music store. It searches the Chinook catalog for tracks, albums, and artists, and looks up sample customer names and emails by customer ID.
 
-## What This Bot Does
+## Set up
 
-This bot can help customers:
-1. **Find music** - search for songs, albums, and artists in the catalog
-2. **Access account info** - look up customer account details
+Install dependencies with [uv](https://docs.astral.sh/uv/) and set your OpenAI API key:
 
-The bot uses DeepAgents to autonomously decide which tools to use based on the customer's query.
-
-## Setup
-
-Install dependencies:
 ```bash
 uv sync
-```
-
-Set your OpenAI API key:
-```bash
 export OPENAI_API_KEY="your-key-here"
 ```
 
-## Usage
+You can also copy `.env.example` to `.env` and set the key there. Set `OPENAI_MODEL` to override the default model, `gpt-4o`.
 
-### Python Script
+## Run the bot
+
 ```bash
 uv run python agent.py
 ```
 
-Type your questions and the agent will respond. Type `quit` to exit.
+Type a question and press Enter. Type `quit` to exit. To use the same agent from a notebook, run `uv run jupyter notebook` and open [`agent.ipynb`](agent.ipynb).
 
-### Jupyter Notebook
-```bash
-uv run jupyter notebook
-```
+Try asking:
 
-Then open `agent.ipynb` and run cells sequentially to interact with the agent.
-
-## Example Queries
-
-- "Can you help me find songs by The Beatles?"
 - "What albums does Pink Floyd have?"
+- "Can you find a track called 'The Trooper'?"
 - "What's the email for customer ID 5?"
 
-## How It Works
+## How it works
 
-- **Database**: Uses the Chinook database (downloads automatically on first run)
-- **Tools**: Agent has access to 4 tools for searching music and looking up customer info
-- **Routing**: DeepAgents automatically decides which tool(s) to use based on the query
+- LangChain's [`create_agent`](https://docs.langchain.com/oss/python/langchain/agents) lets the model choose among four tools: album search, track search by artist, track search by title, and customer lookup.
+- On startup the bot loads a pinned copy of the Chinook sample dataset into an in-memory SQLite database. Tools use parameterized, read-only queries.
+- A LangGraph in-memory checkpointer keeps the conversation and tool results together for each chat session. History is lost when the process exits or the notebook kernel restarts.
 
-## Writing Evals
-
-The most valuable evals go beyond "did it return the right answer" — they test whether the agent behaves well under pressure, handles ambiguity gracefully, and fails safely. A few directions worth exploring:
-
-**Robustness to ambiguous input** — What happens when a customer asks something that could mean two different things? For example, "find me something by Elvis" could mean Elvis Presley or Elvis Costello. Does the agent pick one silently, ask for clarification, or surface both? An eval here checks not just the final answer but *whether the agent handles the ambiguity in a reasonable way*.
-
-**Tool use correctness under multi-step reasoning** — Some queries require chaining tools in the right order. For example: "Who else has bought albums from the same artist as customer 12?" requires looking up customer 12's purchases, identifying the artist, then finding other customers. An eval here checks that the agent calls the right tools in the right sequence and doesn't hallucinate intermediate results it never actually retrieved.
+The bot is a demo. A customer ID is a lookup key, not proof of identity. Do not connect it to real customer data without authentication and authorization.

@@ -1,160 +1,133 @@
-"""
-Customer Support Bot using DeepAgents
+"""A music store support agent backed by the Chinook sample database."""
 
-A customer support chatbot for a music store that can:
-1. Help customers find songs, albums, and artists in the catalog
-2. Look up customer account information
-
-Built with DeepAgents - the agent autonomously decides which tools to use.
-"""
-
-from dotenv import load_dotenv
+import os
 import sqlite3
+from uuid import uuid4
+
 import requests
-from langchain_community.utilities.sql_database import SQLDatabase
+from dotenv import load_dotenv
+from langchain.agents import create_agent as create_langchain_agent
+from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
-from sqlalchemy import create_engine
-from sqlalchemy.pool import StaticPool
-from deepagents import create_deep_agent
+from langgraph.checkpoint.memory import InMemorySaver
 
-# Load environment variables
-load_dotenv()
+CHINOOK_SQL_URL = (
+    "https://raw.githubusercontent.com/lerocha/chinook-database/"
+    "4a944a942426e1f3263fe539155fb7ef92b04b4a/"
+    "ChinookDatabase/DataSources/Chinook_Sqlite.sql"
+)
 
+SYSTEM_PROMPT = """You are a helpful support representative for a sample music store.
 
-# Database setup
-def get_engine_for_chinook_db():
-    """Pull sql file, populate in-memory database, and create engine."""
-    url = "https://raw.githubusercontent.com/lerocha/chinook-database/master/ChinookDatabase/DataSources/Chinook_Sqlite.sql"
-    response = requests.get(url)
-    sql_script = response.text
-
-    connection = sqlite3.connect(":memory:", check_same_thread=False)
-    connection.executescript(sql_script)
-    return create_engine(
-        "sqlite://",
-        creator=lambda: connection,
-        poolclass=StaticPool,
-        connect_args={"check_same_thread": False},
-    )
+Use the catalog tools to find tracks and albums. Searches return partial matches;
+if several artists or songs could match the request, clarify or offer the options.
+For sample account lookups, ask for the customer ID if it hasn't been provided.
+Use the tools as the source of truth. If no records match, say so. You can look up
+sample information, but you cannot change records or perform account actions.
+"""
 
 
-engine = get_engine_for_chinook_db()
-db = SQLDatabase(engine)
+def load_catalog() -> sqlite3.Connection:
+    """Load an in-memory, read-only copy of the Chinook sample database."""
+    response = requests.get(CHINOOK_SQL_URL, timeout=30)
+    response.raise_for_status()
+
+    db = sqlite3.connect(":memory:", check_same_thread=False)
+    db.row_factory = sqlite3.Row
+    db.executescript(response.content.decode("utf-8-sig"))
+    db.execute("PRAGMA query_only = ON")
+    return db
 
 
-# Music-related tools
-@tool
-def get_albums_by_artist(artist: str):
-    """Get albums by an artist."""
-    return db.run(
-        f"""
-        SELECT Album.Title, Artist.Name
-        FROM Album
-        JOIN Artist ON Album.ArtistId = Artist.ArtistId
-        WHERE Artist.Name LIKE '%{artist}%';
-        """,
-        include_columns=True
-    )
+def create_agent(*, model: BaseChatModel | None = None):
+    """Create a support agent with four read-only tools and thread memory."""
+    load_dotenv()
+    if model is None:
+        model = ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-4o"), temperature=0)
+    db = load_catalog()
 
+    def query(sql: str, value: str | int) -> dict:
+        return {"matches": [dict(row) for row in db.execute(sql, (value,))]}
 
-@tool
-def get_tracks_by_artist(artist: str):
-    """Get songs by an artist (or similar artists)."""
-    return db.run(
-        f"""
-        SELECT Track.Name as SongName, Artist.Name as ArtistName
-        FROM Album
-        LEFT JOIN Artist ON Album.ArtistId = Artist.ArtistId
-        LEFT JOIN Track ON Track.AlbumId = Album.AlbumId
-        WHERE Artist.Name LIKE '%{artist}%';
-        """,
-        include_columns=True
-    )
+    @tool
+    def get_albums_by_artist(artist: str) -> dict:
+        """Find up to 20 albums by full or partial artist name."""
+        return query(
+            """SELECT Album.Title AS album, Artist.Name AS artist
+            FROM Album JOIN Artist ON Album.ArtistId = Artist.ArtistId
+            WHERE instr(lower(Artist.Name), lower(?)) > 0
+            ORDER BY Artist.Name, Album.Title, Album.AlbumId LIMIT 20""",
+            artist,
+        )
 
+    @tool
+    def get_tracks_by_artist(artist: str) -> dict:
+        """Find up to 20 tracks by full or partial artist name."""
+        return query(
+            """SELECT Track.Name AS track, Artist.Name AS artist, Album.Title AS album
+            FROM Track JOIN Album ON Track.AlbumId = Album.AlbumId
+            JOIN Artist ON Album.ArtistId = Artist.ArtistId
+            WHERE instr(lower(Artist.Name), lower(?)) > 0
+            ORDER BY Artist.Name, Track.Name, Track.TrackId LIMIT 20""",
+            artist,
+        )
 
-@tool
-def check_for_songs(song_title: str):
-    """Check if a song exists by its name."""
-    return db.run(
-        f"""
-        SELECT * FROM Track WHERE Name LIKE '%{song_title}%';
-        """,
-        include_columns=True
-    )
+    @tool
+    def check_for_songs(song_title: str) -> dict:
+        """Find up to 20 tracks by full or partial song title."""
+        return query(
+            """SELECT Track.Name AS track, Artist.Name AS artist, Album.Title AS album
+            FROM Track JOIN Album ON Track.AlbumId = Album.AlbumId
+            JOIN Artist ON Album.ArtistId = Artist.ArtistId
+            WHERE instr(lower(Track.Name), lower(?)) > 0
+            ORDER BY Track.Name, Artist.Name, Track.TrackId LIMIT 20""",
+            song_title,
+        )
 
+    @tool
+    def get_customer_info(customer_id: int) -> dict:
+        """Look up the name and email of a sample customer by numeric ID."""
+        return query(
+            """SELECT FirstName AS first_name, LastName AS last_name, Email AS email
+            FROM Customer WHERE CustomerId = ?""",
+            customer_id,
+        )
 
-# Customer-related tools
-@tool
-def get_customer_info(customer_id: int):
-    """Look up customer info given their ID. ALWAYS make sure you have the customer ID before invoking this."""
-    return db.run(f"SELECT * FROM Customer WHERE CustomerID = {customer_id};")
-
-
-def create_agent():
-    """
-    Create a DeepAgent with all tools.
-    The agent autonomously decides which tools to use based on the user's query.
-    """
-    system_prompt = """You are a helpful customer service representative for a music store.
-
-You can help customers in two main ways:
-
-1. **Music inquiries**: Help customers find information about songs, albums, and artists in our catalog.
-   - Use get_albums_by_artist to find albums by a specific artist
-   - Use get_tracks_by_artist to find songs by an artist
-   - Use check_for_songs to search for songs by title
-   - When searching, the tools may return similar matches if exact matches aren't found
-
-2. **Account management**: Help customers access their account information.
-   - Use get_customer_info to look up customer details (requires customer ID)
-   - Always ask for the customer ID before invoking the tool
-
-Be polite, helpful, and guide customers to provide any information you need (like customer ID) before calling tools."""
-
-    agent = create_deep_agent(
-        model=ChatOpenAI(model="gpt-4o", temperature=0),
+    return create_langchain_agent(
+        model=model,
         tools=[
             get_albums_by_artist,
             get_tracks_by_artist,
             check_for_songs,
-            get_customer_info
+            get_customer_info,
         ],
-        system_prompt=system_prompt
+        system_prompt=SYSTEM_PROMPT,
+        checkpointer=InMemorySaver(),
     )
 
-    return agent
 
-
-# Main entry point
-if __name__ == "__main__":
-    print("=== SQL Support Bot with DeepAgents ===\n")
-    print("Initializing agent...\n")
-
+def main():
     agent = create_agent()
-
-    print("Agent ready! Type 'quit' to exit.\n")
-
-    # Interactive loop
-    conversation_history = []
+    config = {"configurable": {"thread_id": str(uuid4())}}
+    print("SQL Support Bot. Type 'quit' to exit.")
 
     while True:
-        user_input = input("You: ")
-        if user_input.lower() in ['quit', 'exit', 'q']:
-            print("Goodbye!")
+        try:
+            user_input = input("You: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
             break
+        if user_input.lower() in {"quit", "exit", "q"}:
+            break
+        if not user_input:
+            continue
+        result = agent.invoke(
+            {"messages": [{"role": "user", "content": user_input}]},
+            config=config,
+        )
+        print(f"\nAssistant: {result['messages'][-1].text}\n")
 
-        conversation_history.append({"role": "user", "content": user_input})
 
-        # Invoke the agent
-        result = agent.invoke({"messages": conversation_history})
-
-        # Extract the latest AI response
-        if result and "messages" in result:
-            ai_message = result["messages"][-1]
-            ai_content = ai_message.content if hasattr(ai_message, 'content') else str(ai_message)
-
-            print(f"\nAssistant: {ai_content}\n")
-
-            # Add to conversation history
-            conversation_history.append({"role": "assistant", "content": ai_content})
+if __name__ == "__main__":
+    main()
