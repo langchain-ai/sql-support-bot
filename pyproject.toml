@@ -1,17 +1,16 @@
 [project]
 name = "sql-support-bot"
 version = "0.1.0"
-description = "Add your description here"
+description = "A LangChain support agent for the Chinook music store"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "deepagents>=0.7.13",
     "ipykernel>=7.3.0",
-    "langchain-community>=0.4.2",
+    "langchain==1.4.0",
     "langchain-core>=1.6.1",
     "langchain-openai>=1.6.0",
+    "langgraph==1.2.14",
     "notebook>=7.6.2",
     "python-dotenv>=1.2.3",
     "requests>=2.34.2",
-    "sqlalchemy>=2.0.52",
 ]
