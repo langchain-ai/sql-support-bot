@@ -1,59 +1,36 @@
 # SQL Support Bot
 
-Customer support chatbot built with DeepAgents that interacts with a SQL database (Chinook music store) to answer questions about music and customer accounts.
+A LangChain support agent for the Chinook sample music store. It can search the catalog, answer questions about sales and playlists, and help the signed-in demo customer with purchases and account requests.
 
-## What This Bot Does
+## Set up
 
-This bot can help customers:
-1. **Find music** - search for songs, albums, and artists in the catalog
-2. **Access account info** - look up customer account details
+Install dependencies with [uv](https://docs.astral.sh/uv/). Copy `.env.example` to `.env` and set `OPENAI_API_KEY`. Set `OPENAI_MODEL` to override the default model, `gpt-4o`.
 
-The bot uses DeepAgents to autonomously decide which tools to use based on the customer's query.
-
-## Setup
-
-Install dependencies:
 ```bash
 uv sync
+cp .env.example .env
 ```
 
-Set your OpenAI API key:
-```bash
-export OPENAI_API_KEY="your-key-here"
-```
+## Run the bot
 
-## Usage
+- **Terminal:** Run `uv run python agent.py`. Type a question and press Enter. Type `quit` to exit.
+- **Notebook:** Run `uv run jupyter notebook`, then open [`agent.ipynb`](agent.ipynb).
+- **LangSmith Studio:** Run `uv run --locked --with 'langgraph-cli[inmem]==0.5.1' langgraph dev` and open the Studio URL it prints. The command installs the optional LangGraph CLI in an isolated environment; terminal and notebook users do not need it.
 
-### Python Script
-```bash
-uv run python agent.py
-```
+The bot downloads the sample database from GitHub at startup.
 
-Type your questions and the agent will respond. Type `quit` to exit.
+Try asking:
 
-### Jupyter Notebook
-```bash
-uv run jupyter notebook
-```
+- “What are the top-selling rock tracks?”
+- “What did I buy on my most recent invoice?”
+- “Recommend three tracks in the same genre as my last purchase.”
+- “Change my demo email to listener@example.com.”
+- “Request a refund for my latest invoice because I bought the wrong track.”
 
-Then open `agent.ipynb` and run cells sequentially to interact with the agent.
+## How it works
 
-## Example Queries
+- LangChain's [`create_agent`](https://docs.langchain.com/oss/python/langchain/agents) gives the model catalog shortcuts and tools to inspect tables and run bounded, read-only SQLite queries. The database includes public catalog data, aggregated sales, and only demo customer 5's invoices and line items.
+- Email changes and refund requests pause for explicit approval. Both are scoped to the chat session; a refund request never moves money.
+- LangGraph checkpoints retain the conversation and pending approvals. The terminal and notebook keep state in memory; Studio uses the local dev server's persistence.
 
-- "Can you help me find songs by The Beatles?"
-- "What albums does Pink Floyd have?"
-- "What's the email for customer ID 5?"
-
-## How It Works
-
-- **Database**: Uses the Chinook database (downloads automatically on first run)
-- **Tools**: Agent has access to 4 tools for searching music and looking up customer info
-- **Routing**: DeepAgents automatically decides which tool(s) to use based on the query
-
-## Writing Evals
-
-The most valuable evals go beyond "did it return the right answer" — they test whether the agent behaves well under pressure, handles ambiguity gracefully, and fails safely. A few directions worth exploring:
-
-**Robustness to ambiguous input** — What happens when a customer asks something that could mean two different things? For example, "find me something by Elvis" could mean Elvis Presley or Elvis Costello. Does the agent pick one silently, ask for clarification, or surface both? An eval here checks not just the final answer but *whether the agent handles the ambiguity in a reasonable way*.
-
-**Tool use correctness under multi-step reasoning** — Some queries require chaining tools in the right order. For example: "Who else has bought albums from the same artist as customer 12?" requires looking up customer 12's purchases, identifying the artist, then finding other customers. An eval here checks that the agent calls the right tools in the right sequence and doesn't hallucinate intermediate results it never actually retrieved.
+This is a local demo, not a production support service. It uses a fixed sample account, not real authentication. Do not connect it to real customer data.

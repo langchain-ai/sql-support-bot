@@ -1,160 +1,219 @@
-"""
-Customer Support Bot using DeepAgents
+"""A music store support agent backed by the Chinook sample database."""
 
-A customer support chatbot for a music store that can:
-1. Help customers find songs, albums, and artists in the catalog
-2. Look up customer account information
+import json
+import os
+import re
+from threading import Lock
+from uuid import uuid4
 
-Built with DeepAgents - the agent autonomously decides which tools to use.
-"""
-
+from catalog import DEMO_CUSTOMER_ID, Catalog
 from dotenv import load_dotenv
-import sqlite3
-import requests
-from langchain_community.utilities.sql_database import SQLDatabase
-from langchain_core.tools import tool
+from langchain.agents import create_agent as create_langchain_agent
+from langchain.agents.middleware import (
+    HumanInTheLoopMiddleware,
+    ModelCallLimitMiddleware,
+    ToolCallLimitMiddleware,
+)
+from langchain.tools import ToolRuntime, tool
+from langchain_core.language_models import BaseChatModel
 from langchain_openai import ChatOpenAI
-from sqlalchemy import create_engine
-from sqlalchemy.pool import StaticPool
-from deepagents import create_deep_agent
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.store.memory import InMemoryStore
+from langgraph.types import Command
 
-# Load environment variables
-load_dotenv()
+SYSTEM_PROMPT = """You are a support agent for the Chinook demo music store.
 
+Use the catalog tools for common searches. For other questions, inspect the exposed
+schema and use read-only SQLite to answer questions about the catalog, popularity,
+playlists, and the signed-in demo customer's purchases. MyInvoice and MyInvoiceLine
+contain only their data; TrackSales contains aggregate store-wide units sold.
+There is no access to other accounts. Never ask for or accept another customer ID.
 
-# Database setup
-def get_engine_for_chinook_db():
-    """Pull sql file, populate in-memory database, and create engine."""
-    url = "https://raw.githubusercontent.com/lerocha/chinook-database/master/ChinookDatabase/DataSources/Chinook_Sqlite.sql"
-    response = requests.get(url)
-    sql_script = response.text
+Ground answers in tool results. If a query fails, use the error to revise it. Narrow
+queries when results are truncated rather than claiming the results are exhaustive.
+If a request is ambiguous, clarify it or offer a few grounded options.
 
-    connection = sqlite3.connect(":memory:", check_same_thread=False)
-    connection.executescript(sql_script)
-    return create_engine(
-        "sqlite://",
-        creator=lambda: connection,
-        poolclass=StaticPool,
-        connect_args={"check_same_thread": False},
-    )
+When asked to update the demo email or request a refund, confirm any missing details
+and call the relevant tool so the application can ask for approval. Do not claim an
+update or request succeeded unless the tool confirms it. A refund request is only
+recorded in the demo session; no payment is issued. Use sample data only.
+"""
 
 
-engine = get_engine_for_chinook_db()
-db = SQLDatabase(engine)
+def create_agent(*, model: BaseChatModel | None = None, local: bool = True):
+    """Create the support agent with local or Agent Server persistence."""
+    load_dotenv()
+    if model is None:
+        model = ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-4o"), temperature=0)
+    catalog = Catalog()
+    refund_lock = Lock()
 
+    @tool
+    def list_tables() -> list[str]:
+        """List the available catalog, sales aggregate, and scoped purchase tables."""
+        return list(catalog.schema)
 
-# Music-related tools
-@tool
-def get_albums_by_artist(artist: str):
-    """Get albums by an artist."""
-    return db.run(
-        f"""
-        SELECT Album.Title, Artist.Name
-        FROM Album
-        JOIN Artist ON Album.ArtistId = Artist.ArtistId
-        WHERE Artist.Name LIKE '%{artist}%';
-        """,
-        include_columns=True
-    )
+    @tool
+    def describe_table(table_name: str) -> dict:
+        """Show the columns of a table returned by list_tables."""
+        columns = catalog.schema.get(table_name)
+        return {"columns": columns} if columns else {"error": "Unknown table."}
 
+    @tool
+    def query_store(sql: str) -> dict:
+        """Run a read-only SQLite SELECT over the listed tables; returns up to 25 rows."""
+        return catalog.query(sql)
 
-@tool
-def get_tracks_by_artist(artist: str):
-    """Get songs by an artist (or similar artists)."""
-    return db.run(
-        f"""
-        SELECT Track.Name as SongName, Artist.Name as ArtistName
-        FROM Album
-        LEFT JOIN Artist ON Album.ArtistId = Artist.ArtistId
-        LEFT JOIN Track ON Track.AlbumId = Album.AlbumId
-        WHERE Artist.Name LIKE '%{artist}%';
-        """,
-        include_columns=True
-    )
+    @tool
+    def get_albums_by_artist(artist: str) -> dict:
+        """Find albums by full or partial artist name."""
+        return catalog.query(
+            """SELECT Album.Title AS album, Artist.Name AS artist
+            FROM Album JOIN Artist ON Album.ArtistId = Artist.ArtistId
+            WHERE instr(lower(Artist.Name), lower(?)) > 0
+            ORDER BY Artist.Name, Album.Title, Album.AlbumId""",
+            (artist,),
+        )
 
+    @tool
+    def get_tracks_by_artist(artist: str) -> dict:
+        """Find tracks by full or partial artist name."""
+        return catalog.query(
+            """SELECT Track.Name AS track, Artist.Name AS artist, Album.Title AS album
+            FROM Track JOIN Album ON Track.AlbumId = Album.AlbumId
+            JOIN Artist ON Album.ArtistId = Artist.ArtistId
+            WHERE instr(lower(Artist.Name), lower(?)) > 0
+            ORDER BY Artist.Name, Track.Name, Track.TrackId""",
+            (artist,),
+        )
 
-@tool
-def check_for_songs(song_title: str):
-    """Check if a song exists by its name."""
-    return db.run(
-        f"""
-        SELECT * FROM Track WHERE Name LIKE '%{song_title}%';
-        """,
-        include_columns=True
-    )
+    @tool
+    def check_for_songs(song_title: str) -> dict:
+        """Find tracks by full or partial song title."""
+        return catalog.query(
+            """SELECT Track.Name AS track, Artist.Name AS artist, Album.Title AS album
+            FROM Track JOIN Album ON Track.AlbumId = Album.AlbumId
+            JOIN Artist ON Album.ArtistId = Artist.ArtistId
+            WHERE instr(lower(Track.Name), lower(?)) > 0
+            ORDER BY Track.Name, Artist.Name, Track.TrackId""",
+            (song_title,),
+        )
 
+    def namespace(runtime: ToolRuntime) -> tuple[str, str]:
+        return ("demo_account", runtime.config["configurable"]["thread_id"])
 
-# Customer-related tools
-@tool
-def get_customer_info(customer_id: int):
-    """Look up customer info given their ID. ALWAYS make sure you have the customer ID before invoking this."""
-    return db.run(f"SELECT * FROM Customer WHERE CustomerID = {customer_id};")
+    @tool
+    def get_my_account(runtime: ToolRuntime) -> dict:
+        """Read the signed-in demo customer's account email."""
+        item = runtime.store.get(namespace(runtime), "email")
+        return {
+            "customer_id": DEMO_CUSTOMER_ID,
+            "email": item.value["email"] if item else "demo@example.com",
+        }
 
+    @tool
+    def update_email(email: str, runtime: ToolRuntime) -> dict:
+        """Update this demo customer's email for the current session after approval."""
+        email = email.strip()
+        if len(email) > 254 or not re.fullmatch(
+            r"[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+", email
+        ):
+            return {"error": "Provide a valid demo email address."}
+        runtime.store.put(namespace(runtime), "email", {"email": email})
+        return {"email": email, "status": "updated"}
 
-def create_agent():
-    """
-    Create a DeepAgent with all tools.
-    The agent autonomously decides which tools to use based on the user's query.
-    """
-    system_prompt = """You are a helpful customer service representative for a music store.
+    @tool
+    def request_refund(invoice_id: int, reason: str, runtime: ToolRuntime) -> dict:
+        """Record a demo refund request for one of your invoices after approval."""
+        if invoice_id not in catalog.invoice_ids:
+            return {"error": "That invoice does not belong to the demo account."}
+        reason = reason.strip()
+        if not 0 < len(reason) <= 500:
+            return {"error": "Provide a reason no longer than 500 characters."}
+        key = f"refund-{invoice_id}"
+        store_namespace = namespace(runtime)
+        with refund_lock:
+            if item := runtime.store.get(store_namespace, key):
+                return {**item.value, "status": "already requested"}
+            request = {"invoice_id": invoice_id, "reason": reason}
+            runtime.store.put(store_namespace, key, request)
+            return {**request, "status": "requested, not paid"}
 
-You can help customers in two main ways:
-
-1. **Music inquiries**: Help customers find information about songs, albums, and artists in our catalog.
-   - Use get_albums_by_artist to find albums by a specific artist
-   - Use get_tracks_by_artist to find songs by an artist
-   - Use check_for_songs to search for songs by title
-   - When searching, the tools may return similar matches if exact matches aren't found
-
-2. **Account management**: Help customers access their account information.
-   - Use get_customer_info to look up customer details (requires customer ID)
-   - Always ask for the customer ID before invoking the tool
-
-Be polite, helpful, and guide customers to provide any information you need (like customer ID) before calling tools."""
-
-    agent = create_deep_agent(
-        model=ChatOpenAI(model="gpt-4o", temperature=0),
+    return create_langchain_agent(
+        model=model,
         tools=[
+            list_tables,
+            describe_table,
+            query_store,
             get_albums_by_artist,
             get_tracks_by_artist,
             check_for_songs,
-            get_customer_info
+            get_my_account,
+            update_email,
+            request_refund,
         ],
-        system_prompt=system_prompt
+        system_prompt=SYSTEM_PROMPT,
+        middleware=[
+            ModelCallLimitMiddleware(run_limit=8),
+            ToolCallLimitMiddleware(run_limit=16),
+            HumanInTheLoopMiddleware(
+                interrupt_on={
+                    name: {"allowed_decisions": ["approve", "reject"]}
+                    for name in ("update_email", "request_refund")
+                }
+            ),
+        ],
+        checkpointer=InMemorySaver() if local else None,
+        store=InMemoryStore() if local else None,
     )
 
-    return agent
+
+def studio_agent():
+    """Build the graph with Agent Server supplying checkpoints and store."""
+    return create_agent(local=False)
 
 
-# Main entry point
-if __name__ == "__main__":
-    print("=== SQL Support Bot with DeepAgents ===\n")
-    print("Initializing agent...\n")
+def chat_config() -> dict:
+    return {"configurable": {"thread_id": str(uuid4())}, "recursion_limit": 40}
 
+
+def chat_turn(agent, config: dict, question: str) -> str:
+    """Run one chat turn and handle approval prompts locally."""
+    result = agent.invoke({"messages": [{"role": "user", "content": question}]}, config)
+    while result.get("__interrupt__"):
+        resumes = {}
+        for pending in result["__interrupt__"]:
+            decisions = []
+            for action in pending.value["action_requests"]:
+                answer = input(
+                    f"Approve {action['name']} {json.dumps(action['args'])}? [y/N] "
+                )
+                decisions.append(
+                    {"type": "approve" if answer.strip().lower() == "y" else "reject"}
+                )
+            resumes[pending.id] = {"decisions": decisions}
+        result = agent.invoke(Command(resume=resumes), config)
+    return result["messages"][-1].text
+
+
+def main():
     agent = create_agent()
-
-    print("Agent ready! Type 'quit' to exit.\n")
-
-    # Interactive loop
-    conversation_history = []
+    config = chat_config()
+    print(
+        f"SQL Support Bot. Signed in as demo customer {DEMO_CUSTOMER_ID}. Type 'quit' to exit."
+    )
 
     while True:
-        user_input = input("You: ")
-        if user_input.lower() in ['quit', 'exit', 'q']:
-            print("Goodbye!")
+        try:
+            question = input("You: ").strip()
+            if question.lower() in {"quit", "exit", "q"}:
+                break
+            if question:
+                print(f"\nAssistant: {chat_turn(agent, config, question)}\n")
+        except (EOFError, KeyboardInterrupt):
+            print()
             break
 
-        conversation_history.append({"role": "user", "content": user_input})
 
-        # Invoke the agent
-        result = agent.invoke({"messages": conversation_history})
-
-        # Extract the latest AI response
-        if result and "messages" in result:
-            ai_message = result["messages"][-1]
-            ai_content = ai_message.content if hasattr(ai_message, 'content') else str(ai_message)
-
-            print(f"\nAssistant: {ai_content}\n")
-
-            # Add to conversation history
-            conversation_history.append({"role": "assistant", "content": ai_content})
+if __name__ == "__main__":
+    main()
