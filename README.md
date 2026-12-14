@@ -1,36 +1,36 @@
 # SQL Support Bot
 
-A LangChain chatbot for a sample music store. It searches the Chinook catalog for tracks, albums, and artists, and looks up sample customer names and emails by customer ID.
+A LangChain support agent for the Chinook sample music store. It can search the catalog, answer questions about sales and playlists, and help the signed-in demo customer with purchases and account requests.
 
 ## Set up
 
-Install dependencies with [uv](https://docs.astral.sh/uv/) and set your OpenAI API key:
+Install dependencies with [uv](https://docs.astral.sh/uv/). Copy `.env.example` to `.env` and set `OPENAI_API_KEY`. Set `OPENAI_MODEL` to override the default model, `gpt-4o`.
 
 ```bash
 uv sync
-export OPENAI_API_KEY="your-key-here"
+cp .env.example .env
 ```
-
-You can also copy `.env.example` to `.env` and set the key there. Set `OPENAI_MODEL` to override the default model, `gpt-4o`.
 
 ## Run the bot
 
-```bash
-uv run python agent.py
-```
+- **Terminal:** Run `uv run python agent.py`. Type a question and press Enter. Type `quit` to exit.
+- **Notebook:** Run `uv run jupyter notebook`, then open [`agent.ipynb`](agent.ipynb).
+- **LangSmith Studio:** Run `uv run --locked --with 'langgraph-cli[inmem]==0.5.1' langgraph dev` and open the Studio URL it prints. The command installs the optional LangGraph CLI in an isolated environment; terminal and notebook users do not need it.
 
-Type a question and press Enter. Type `quit` to exit. To use the same agent from a notebook, run `uv run jupyter notebook` and open [`agent.ipynb`](agent.ipynb).
+The bot downloads the sample database from GitHub at startup.
 
 Try asking:
 
-- "What albums does Pink Floyd have?"
-- "Can you find a track called 'The Trooper'?"
-- "What's the email for customer ID 5?"
+- “What are the top-selling rock tracks?”
+- “What did I buy on my most recent invoice?”
+- “Recommend three tracks in the same genre as my last purchase.”
+- “Change my demo email to listener@example.com.”
+- “Request a refund for my latest invoice because I bought the wrong track.”
 
 ## How it works
 
-- LangChain's [`create_agent`](https://docs.langchain.com/oss/python/langchain/agents) lets the model choose among four tools: album search, track search by artist, track search by title, and customer lookup.
-- On startup the bot loads a pinned copy of the Chinook sample dataset into an in-memory SQLite database. Tools use parameterized, read-only queries.
-- A LangGraph in-memory checkpointer keeps the conversation and tool results together for each chat session. History is lost when the process exits or the notebook kernel restarts.
+- LangChain's [`create_agent`](https://docs.langchain.com/oss/python/langchain/agents) gives the model catalog shortcuts and tools to inspect tables and run bounded, read-only SQLite queries. The database includes public catalog data, aggregated sales, and only demo customer 5's invoices and line items.
+- Email changes and refund requests pause for explicit approval. Both are scoped to the chat session; a refund request never moves money.
+- LangGraph checkpoints retain the conversation and pending approvals. The terminal and notebook keep state in memory; Studio uses the local dev server's persistence.
 
-The bot is a demo. A customer ID is a lookup key, not proof of identity. Do not connect it to real customer data without authentication and authorization.
+This is a local demo, not a production support service. It uses a fixed sample account, not real authentication. Do not connect it to real customer data.
